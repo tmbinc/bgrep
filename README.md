@@ -28,8 +28,8 @@ curl -L 'https://github.com/tmbinc/bgrep/raw/main/bgrep.c' | gcc -O2 -x c -o $HO
 ## Usage
 
 ```
-bgrep [-r] [-B bytes] [-A bytes] [-C bytes] <hex> [<path> [...]]
-bgrep [-r] -f <pattern> [-m <mask>] [<path> [...]]
+bgrep [-r] [-S] [-B bytes] [-A bytes] [-C bytes] <hex> [<path> [...]]
+bgrep [-r] [-S] -f <pattern> [-m <mask>] [<path> [...]]
 ```
 
 | Option       | Description                                              |
@@ -38,6 +38,7 @@ bgrep [-r] -f <pattern> [-m <mask>] [<path> [...]]
 | `-A <bytes>` | print `<bytes>` of context after each match             |
 | `-C <bytes>` | print `<bytes>` of context before **and** after a match |
 | `-r`         | recurse into directories                                |
+| `-S`         | skip holes in sparse files                              |
 | `-f <file>`  | read the search pattern from a file instead of `<hex>`  |
 | `-m <file>`  | read a mask file (wildcard bytes for the pattern)       |
 

@@ -3,10 +3,10 @@
 bgrep \- a binary grep
 .SH SYNOPSIS
 .B bgrep
-[\fB\-r\fR] [\fB\-B\fR bytes] [\fB\-A\fR bytes] [\fB\-C\fR bytes] <hex> [<path> [...]]
+[\fB\-r\fR] [\fB\-S\fR] [\fB\-B\fR bytes] [\fB\-A\fR bytes] [\fB\-C\fR bytes] <hex> [<path> [...]]
 .br
 .B bgrep
-[\fB\-r\fR] \fB\-f\fR <pattern path> [\fB\-m\fR <mask path>] [<path> [...]]
+[\fB\-r\fR] [\fB\-S\fR] \fB\-f\fR <pattern path> [\fB\-m\fR <mask path>] [<path> [...]]
 .SH DESCRIPTION
 A grep(1), but for binary files; searches for hex patterns.
 .PP
@@ -46,6 +46,12 @@ shown in between
 .TP
 .B \-r
 recurse into directories
+.TP
+.B \-S
+skip holes in sparse files (only effective on file systems supporting
+.BR lseek (3)
+SEEK_DATA/SEEK_HOLE; silently ignored otherwise).
+Matches that start or end inside a hole are not found.
 .TP
 .BR \-f " <file>"
 read the search pattern (in binary) from a file instead of <hex>

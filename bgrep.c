@@ -26,6 +26,8 @@
 //
 
 #define _FILE_OFFSET_BITS 64
+// SEEK_DATA/SEEK_HOLE are declared by glibc only when _GNU_SOURCE is defined
+#define _GNU_SOURCE
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -40,8 +42,20 @@
 #include <ctype.h>
 #include <stdarg.h>
 #include <limits.h>
+#include <stddef.h>
 
 #define BGREP_VERSION "0.3"
+
+#ifdef __linux__
+#include <linux/fiemap.h>   /* struct fiemap */
+#include <linux/fs.h>       /* defines FS_IOC_FIEMAP = _IOWR('f', 11, struct fiemap) */
+#include <sys/ioctl.h>
+#ifndef FS_IOC_FIEMAP
+/* Older glibc (pre-2.36) used 'f', 9 in linux/fiemap.h; prefer the
+ * kernel's own definition from linux/fs.h when available. */
+#define FS_IOC_FIEMAP _IOWR('f', 11, struct fiemap)
+#endif
+#endif
 
 // The Windows/DOS implementation of read(3) opens files in text mode by default,
 // which means that an 0x1A byte is considered the end of the file unless a non-standard
@@ -52,6 +66,7 @@
 
 int bytes_before = 0, bytes_after = 0;
 bool surround_match = false;
+bool skip_holes = false;
 char **original_argv;
 
 void err(int eval, const char *msg, ...);
@@ -142,9 +157,197 @@ void dump_context(int fd, unsigned long long pos, int match_len)
 	}
 }
 
+// FIEMAP is the ioctl behind filefrag: unlike lseek(SEEK_HOLE), it is
+// implemented by more filesystems (e.g. CIFS), so it serves as a fallback
+// source of hole information on systems where llseek seeking is not supported.
+#ifdef __linux__
+typedef struct
+{
+	off_t *starts, *ends;
+	size_t n, cap;
+	off_t size;
+} HoleMap;
+
+#define FIEMAP_BATCH 1000 /* kernel caps a FIEMAP query to 1000 extents */
+#define HOLEMAP_EXTENTS_MAX (1u << 20)
+
+// builds a sorted list of data extents for the file, covering the file size
+static bool build_holemap(int fd, HoleMap *m)
+{
+	struct stat st;
+
+	memset(m, 0, sizeof(*m));
+	if (fstat(fd, &st) != 0)
+		return false;
+
+	m->size = st.st_size;
+
+	void *tmp = malloc(offsetof(struct fiemap, fm_extents) + FIEMAP_BATCH * sizeof(struct fiemap_extent));
+	if (!tmp)
+		return false;
+	struct fiemap *fi = tmp;
+
+	bool ok = false;
+	unsigned long long q = 0;
+
+	while (q < (unsigned long long)m->size)
+	{
+		unsigned long long remaining = (unsigned long long)m->size - q;
+
+		fi->fm_start = q;
+		fi->fm_length = remaining;
+		fi->fm_flags = 0;
+		fi->fm_mapped_extents = 0;
+		fi->fm_extent_count = FIEMAP_BATCH;
+
+		if (ioctl(fd, FS_IOC_FIEMAP, fi) != 0)
+		{
+			free(tmp);
+			free(m->starts);
+			free(m->ends);
+			m->starts = m->ends = NULL;
+			m->n = 0;
+			return false;
+		}
+
+		size_t count = fi->fm_mapped_extents;
+		bool done = false;
+
+		for (size_t i = 0; i < count; i++)
+		{
+			struct fiemap_extent *e = fi->fm_extents + i;
+
+			if (e->fe_flags & FIEMAP_EXTENT_LAST)
+				done = true;
+			if (e->fe_length == 0)
+				continue;
+
+			if (m->n >= HOLEMAP_EXTENTS_MAX)
+			{
+				// too many extents, give up on hole skipping
+				free(tmp);
+				free(m->starts);
+				free(m->ends);
+				m->starts = m->ends = NULL;
+				m->n = 0;
+				return false;
+			}
+			if (m->n == m->cap)
+			{
+				size_t ncap = m->cap ? m->cap * 2 : 1024;
+				off_t *ns = realloc(m->starts, ncap * sizeof(off_t));
+				if (!ns)
+				{
+					free(tmp);
+					free(m->starts);
+					free(m->ends);
+					m->starts = m->ends = NULL;
+					m->n = 0;
+					return false;
+				}
+				off_t *ne = realloc(m->ends, ncap * sizeof(off_t));
+				if (!ne)
+				{
+					free(ns);
+					free(tmp);
+					free(m->ends);
+					m->starts = m->ends = NULL;
+					m->n = 0;
+					return false;
+				}
+				m->starts = ns;
+				m->ends = ne;
+				m->cap = ncap;
+			}
+			m->starts[m->n] = (off_t)e->fe_logical;
+			m->ends[m->n] = (off_t)e->fe_logical + (off_t)e->fe_length;
+			m->n++;
+		}
+
+		if (done)
+			break;
+
+		// advance to the end of the last returned extent, or to the end of
+		// the queried range if it contained no extents (a pure hole)
+		unsigned long long last = q + remaining;
+		for (size_t i = count; i-- > 0;)
+		{
+			if (fi->fm_extents[i].fe_length == 0)
+				continue;
+			last = (unsigned long long)fi->fm_extents[i].fe_logical + fi->fm_extents[i].fe_length;
+			break;
+		}
+		if (last <= q)
+			break; /* no progress */
+		q = last;
+	}
+
+	ok = true;
+	free(tmp);
+	return ok;
+}
+
+// lseek(SEEK_HOLE) equivalent: start of the hole at or after off
+static off_t holemap_next_hole(const HoleMap *m, off_t off)
+{
+	if (off >= m->size)
+		return m->size;
+
+	// find the last extent with start <= off
+	size_t lo = 0, hi = m->n;
+	while (lo < hi)
+	{
+		size_t mid = (lo + hi + 1) >> 1;
+		if (m->starts[mid - 1] <= off)
+			lo = mid;
+		else
+			hi = mid - 1;
+	}
+
+	if (lo > 0 && m->ends[lo - 1] > off)
+		return m->ends[lo - 1]; /* in data: hole starts at its end */
+	if (lo < m->n)
+		return (lo > 0) ? m->ends[lo - 1] : 0; /* in a hole: start of that hole */
+	return m->size;
+}
+
+// lseek(SEEK_DATA) equivalent: start of the data region at or after off,
+// or -1 with errno ENXIO if the rest of the file is one hole
+static off_t holemap_next_data(const HoleMap *m, off_t off)
+{
+	if (off >= m->size)
+	{
+		errno = ENXIO;
+		return (off_t)-1;
+	}
+
+	size_t lo = 0, hi = m->n;
+	while (lo < hi)
+	{
+		size_t mid = (lo + hi + 1) >> 1;
+		if (m->starts[mid - 1] <= off)
+			lo = mid;
+		else
+			hi = mid - 1;
+	}
+
+	if (lo > 0 && m->ends[lo - 1] > off)
+		return off; /* in data */
+	if (lo < m->n)
+		return m->starts[lo];
+	errno = ENXIO;
+	return (off_t)-1;
+}
+#endif
+
 void searchfile(const char *filename, int fd, const unsigned char *value, const unsigned char *mask, int len)
 {
 	off_t offset = 0;
+
+#ifdef __linux__
+	HoleMap hmap = {0};
+	bool use_map = false, tried_fiemap = false;
+#endif
 
 	// use a search buffer which is at least the next power of two after len
 	// and on a 16-byte boundary
@@ -163,8 +366,82 @@ void searchfile(const char *filename, int fd, const unsigned char *value, const 
 	while (1)
 	{
 		int r;
+		size_t toread = bufsize - len;
 
-		r = read(fd, buf + len, bufsize - len);
+		// skip over holes (unallocated file regions read as zeros)
+		// note: matches that start or end inside a hole are not found
+		if (skip_holes)
+		{
+			off_t hole;
+
+#ifdef __linux__
+			if (use_map)
+				hole = holemap_next_hole(&hmap, offset);
+			else
+#endif
+				hole = lseek(fd, offset, SEEK_HOLE);
+
+			if (hole == (off_t)-1)
+			{
+#ifdef __linux__
+				// SEEK_HOLE not supported by this filesystem (e.g. CIFS): try
+				// to build an extent map from the FIEMAP ioctl once
+				if (!tried_fiemap)
+				{
+					tried_fiemap = true;
+					if (build_holemap(fd, &hmap))
+						use_map = true;
+				}
+				if (use_map)
+					hole = holemap_next_hole(&hmap, offset);
+#endif
+			}
+
+			if (hole == (off_t)-1)
+			{
+				// seeking unsupported, fall back to plain reads
+				lseek(fd, offset, SEEK_SET);
+				skip_holes = false;
+			} else if (hole > offset)
+			{
+				// lseek() left the file position at the start of the hole
+				lseek(fd, offset, SEEK_SET);
+				if (hole - offset < (off_t)toread)
+				{
+					// stop reading at the start of the hole
+					toread = (size_t)(hole - offset);
+				}
+			} else if (hole <= offset)
+			{
+				off_t data;
+
+#ifdef __linux__
+				if (use_map)
+					data = holemap_next_data(&hmap, offset);
+				else
+#endif
+					data = lseek(fd, offset, SEEK_DATA);
+				int lerr = errno;
+
+				if (data == (off_t)-1)
+				{
+					lseek(fd, offset, SEEK_SET);
+					// lseek() reports the rest of the file as one hole with
+					// errno == 0 (POSIX) or ENXIO (Linux)
+					if (lerr == 0 || lerr == ENXIO)
+						break;
+					skip_holes = false;
+				} else
+				{
+					if (data - offset >= (off_t)len)
+						memset(buf, 0, (size_t)len);
+					lseek(fd, data, SEEK_SET);
+					offset = data; /* the file offset is already at data */
+				}
+			}
+		}
+
+		r = read(fd, buf + len, toread);
 
 		if (r < 0)
 		{
@@ -197,6 +474,10 @@ void searchfile(const char *filename, int fd, const unsigned char *value, const 
 	}
 
 	free(buf);
+#ifdef __linux__
+	free(hmap.starts);
+	free(hmap.ends);
+#endif
 }
 
 typedef struct Options
@@ -284,8 +565,8 @@ void usage()
 {
 	fprintf(stderr, "bgrep version: %s\n", BGREP_VERSION);
 	fprintf(stderr, "usage:\n");
-	fprintf(stderr, "	%s [-r] [-B bytes] [-A bytes] [-C bytes] <hex> [<path> [...]]\n", *original_argv);
-	fprintf(stderr, "	%s [-r] -f <pattern> [-m <mask>] [<path> [...]]\n", *original_argv);
+	fprintf(stderr, "	%s [-r] [-S] [-B bytes] [-A bytes] [-C bytes] <hex> [<path> [...]]\n", *original_argv);
+	fprintf(stderr, "	%s [-r] [-S] -f <pattern> [-m <mask>] [<path> [...]]\n", *original_argv);
 	exit(1);
 }
 
@@ -293,7 +574,7 @@ void parse_opts(int argc, char **argv, Options *options)
 {
 	int c;
 
-	while ((c = getopt(argc, argv, "A:B:C:f:m:r")) != -1)
+	while ((c = getopt(argc, argv, "A:B:C:Sf:m:r")) != -1)
 	{
 		switch (c)
 		{
@@ -306,6 +587,9 @@ void parse_opts(int argc, char **argv, Options *options)
 			case 'C':
 				bytes_before = bytes_after = atoi(optarg);
 				surround_match = true;
+				break;
+			case 'S':
+				skip_holes = true;
 				break;
 			case 'f':
 				options->pattern_path = optarg;
