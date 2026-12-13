@@ -33,6 +33,22 @@ if [ $PREPARE -eq 1 ]; then
   printf "%08x\n" ${index} >> /tmp/bgrepExpectedResult.txt
  done
 
+ #
+ # create sparse files to test -S (skip holes)
+ # bgrepSparseTest: 100KiB of 'A', a 64MiB hole, then "BBBC", then 20KiB of 'A'
+ # bgrepSparseTail: "BBBC" at offset 0, then a 64MiB hole to EOF
+ # bgrepSparseHole: an all-hole 64MiB file (zeros only)
+ #
+ SPARSE_PRE=102400
+ SPARSE_HOLE=67108864
+ perl -e 'open(F, "+>", $ARGV[0]) or die; print F "A" x $ARGV[1]; seek(F, $ARGV[1] + $ARGV[2], 0); print F "BBBC"; print F "A" x 20480; close F' /tmp/bgrepSparseTest.txt ${SPARSE_PRE} ${SPARSE_HOLE}
+ printf "%08x\n" $((SPARSE_PRE + SPARSE_HOLE)) > /tmp/bgrepSparseExpectedResult.txt
+
+ perl -e 'open(F, "+>", $ARGV[0]) or die; print F "BBBC"; seek(F, 4 + $ARGV[1], 0); print F "A"; close F' /tmp/bgrepSparseTail.txt ${SPARSE_HOLE}
+ printf "00000000\n" > /tmp/bgrepSparseTailExpectedResult.txt
+
+ perl -e 'open(F, "+>", $ARGV[0]) or die; truncate(F, $ARGV[1]); close F' /tmp/bgrepSparseHole.txt ${SPARSE_HOLE}
+
 fi
 
 #
@@ -63,3 +79,33 @@ echo "FFFFFF" | xxd -p -r > /tmp/bgrep-mask
 echo -e "\nDifferences between /tmp/results.txt and /tmp/bgrepExpectedResult.txt (file+mask):"
 
 diff -u /tmp/results.txt /tmp/bgrepExpectedResult.txt || exit 1
+
+# -S: a hole between matches must not prevent finding the match after it
+# (and plain search should find it too, holes read as zeros)
+# bgrepSparseTest and bgrepSparseTail each contain exactly one "BBB"
+
+echo "Testing -S (skip holes): bgrepSparseTest"
+"${SCRIPT_PATH}"/../bgrep -S 424242 /tmp/bgrepSparseTest.txt | sed 's/^.*: //g' > /tmp/results.txt
+diff -u /tmp/results.txt /tmp/bgrepSparseExpectedResult.txt || exit 1
+
+"${SCRIPT_PATH}"/../bgrep 424242 /tmp/bgrepSparseTest.txt | sed 's/^.*: //g' > /tmp/results.txt
+diff -u /tmp/results.txt /tmp/bgrepSparseExpectedResult.txt || exit 1
+
+echo "Testing -S (skip holes): bgrepSparseTail (hole after the match)"
+"${SCRIPT_PATH}"/../bgrep -S 424242 /tmp/bgrepSparseTail.txt | sed 's/^.*: //g' > /tmp/results.txt
+diff -u /tmp/results.txt /tmp/bgrepSparseTailExpectedResult.txt || exit 1
+
+# an all-hole file is all zeros: -S must report no match for a zero pattern
+# (some filesystems materialize small holes; only enforce this when the
+# file is actually sparse)
+echo "Testing -S (skip holes): bgrepSparseHole (no zero matches in a hole)"
+"${SCRIPT_PATH}"/../bgrep -S 0000 /tmp/bgrepSparseHole.txt > /tmp/results.txt
+if [ -s /tmp/results.txt ];then
+ fileSize=$(stat -f%z /tmp/bgrepSparseHole.txt 2>/dev/null || stat -c%s /tmp/bgrepSparseHole.txt)
+ fileBlocks=$(stat -f%b /tmp/bgrepSparseHole.txt 2>/dev/null || stat -c%b /tmp/bgrepSparseHole.txt)
+ if [ $((fileBlocks * 512)) -lt "$fileSize" ];then
+  echo "unexpected zero matches inside an all-hole file"
+  exit 1
+ fi
+ echo "file was materialized by the filesystem, skipping all-hole check"
+fi
